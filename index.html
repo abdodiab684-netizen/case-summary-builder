@@ -23,6 +23,10 @@ textarea{min-height:64px;resize:vertical}
 .row{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:8px}
 button{cursor:pointer;margin:12px 6px 0 0}
 #copy{background:var(--accent);color:var(--paper);border-color:var(--accent)}
+#msg.loading{display:inline-flex;align-items:center;gap:8px;color:var(--accent);font-weight:600}
+#msg.loading:before{content:"";width:14px;height:14px;border:2px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:ai-spin .8s linear infinite}
+@keyframes ai-spin{to{transform:rotate(360deg)}}
+#retry{margin:4px 6px;padding:5px 10px;border-color:var(--accent);color:var(--accent)}
 #out{background:var(--paper);padding:20px;border-radius:6px;overflow-wrap:anywhere}
 #out h2{font-size:1rem;text-decoration:underline;text-underline-offset:4px;margin:18px 0 6px}
 #out h2:first-child{margin-top:0}
@@ -54,9 +58,9 @@ th{font-weight:600}
 </form>
 <div>
 <article id="out"></article>
-<div class="bar"><button type="button" id="organize">Review &amp; write summary with AI</button><button type="button" id="copy">Copy summary</button><button type="button" id="pdf">Export as PDF</button> <span id="msg" role="status"></span></div>
+<div class="bar"><button type="button" id="organize">Clinical reasoning &amp; next steps with AI</button><button type="button" id="copy">Copy summary</button><button type="button" id="pdf">Export as PDF</button> <span id="msg" role="status" aria-live="polite"></span><button type="button" id="retry" hidden>Retry AI</button></div>
 <details id="ai"><summary>AI Assistant</summary>
-<p dir="rtl">بيقرأ الملخص ويقترح differential diagnosis والفحوصات والخطوة الجاية. ده مساعد للتفكير وممكن يغلط، والقرار ليك. الملخص بيتبعت لـ Claude، فاتأكد إنه من غير أي بيانات تعرّف المريض.</p>
+<p dir="rtl">يساعدك في تحليل الشكوى، تحديد علامات الخطر، وضع differential diagnosis، واقتراح أسئلة وفحوصات وخطوات تالية. مساعد للتفكير وليس بديلًا عن التقييم السريري. لا تدخل أي بيانات تعرّف المريض. تُرسل البيانات النصية إلى مزود نموذج AI عبر OpenRouter.</p>
 <label>Your question (optional)<input id="ask" dir="auto"></label>
 <button type="button" id="run">Analyze case</button>
 <div id="ans" dir="auto" style="white-space:pre-wrap;margin-top:12px" role="status"></div>
@@ -782,47 +786,102 @@ $("pdf").onclick=async()=>{
   $("msg").textContent="PDF ready";
  }catch(e){$("msg").textContent="PDF was not saved. Try again from the online link in a browser."}
 };
+// OpenRouter direct browser integration. The API key is exposed in client-side HTML by design.
+const OPENROUTER_API_KEY = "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";
+const OPENROUTER_MODEL = "openrouter/free";
+const AI_TIMEOUT_MS = 45000;
+async function askOpenRouter(prompt, onText){
+ const controller = new AbortController();
+ const timeoutId = setTimeout(()=>controller.abort(), AI_TIMEOUT_MS);
+ let response, data;
+ try {
+  response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+   method:"POST",
+   signal:controller.signal,
+   headers:{
+    "Authorization":"Bearer "+OPENROUTER_API_KEY,
+    "Content-Type":"application/json",
+    "HTTP-Referer": location.origin,
+    "X-Title":"Case Summary Builder"
+   },
+   // Ask OpenRouter to prefer the fastest currently available free provider/model.
+   body:JSON.stringify({model:OPENROUTER_MODEL, provider:{sort:"throughput",allow_fallbacks:true}, messages:[{role:"user",content:prompt}], temperature:0.2})
+  });
+  data = await response.json().catch(()=>({}));
+ } catch(err) {
+  if(err.name === "AbortError") throw new Error("TIMEOUT: AI did not respond within 45 seconds. Try again; free models can be busy.");
+  throw new Error("NETWORK: Could not connect to OpenRouter. Check your internet connection and try again.");
+ } finally { clearTimeout(timeoutId); }
+ if(!response.ok){
+  const detail=data?.error?.message || `OpenRouter request failed (${response.status})`;
+  if(response.status===429) throw new Error("RATE_LIMIT: Free-model limit reached or the model is busy. Wait briefly, then retry. "+detail);
+  throw new Error(detail);
+ }
+ const content=data?.choices?.[0]?.message?.content;
+ const result=Array.isArray(content)?content.map(x=>x.text||"").join("\n"):content;
+ if(!result) throw new Error("The selected free model returned an empty response. Try again or wait for another free model.");
+ if(onText) onText(result);
+ return {text:result, truncated:!!data?.choices?.[0]?.finish_reason && data.choices[0].finish_reason!=="stop"};
+}
 let busy=false;
 let aiOrganized=false;
+let retryAction=null;
+function aiLoading(message){$("msg").classList.add("loading");$("msg").textContent=message;$("retry").hidden=true;retryAction=null;}
+function aiFinished(message){$("msg").classList.remove("loading");$("msg").textContent=message;}
+function aiFailed(error, action){
+ $("msg").classList.remove("loading");
+ $("msg").textContent=error?.message || "AI request failed. Please try again.";
+ retryAction=action; $("retry").hidden=false;
+}
+$("retry").onclick=()=>{if(!busy&&retryAction)retryAction();};
+// Clinical reasoning workflow: keep the original case summary unchanged and show a structured clinical review.
 $("organize").onclick=async()=>{
  if(busy)return;
  const say=t=>$("msg").textContent=t;
  if(!$("out").querySelector("h2,h3"))return say("Enter the case details first.");
- const sample=window.claude&&window.claude.use?await window.claude.use("sample"):null;
- if(!sample)return say("AI summary writing works only in the online version.");
  const source=$("out").innerText;
- busy=true;$("organize").disabled=true;say("AI is reviewing and organizing the case…");
+ busy=true;$("organize").disabled=true;aiLoading("AI is working: checking red flags and clinical reasoning…");
  try{
-  const r=await sample(`You are a meticulous clinical documentation assistant. Rewrite the supplied patient information into a clean, professional, concise medical case summary. Preserve the existing section order and all clinically relevant facts, findings, values, dates, and laboratory units exactly. Correct spelling and grammar, standardize terminology and formatting, and group related information under clear headings. Do NOT diagnose, interpret, add recommendations, invent details, convert units, or assume that unmentioned findings are normal. Do not omit abnormal or relevant negative findings. If a value or unit is absent, do not create one. Keep uncertainty and ambiguity explicit. Do not include patient-identifying information. Return ONLY the organized case summary, in plain text, ready to paste into a clinical case presentation.
+  const r=await askOpenRouter(`Act as a careful clinical reasoning assistant supporting a physician in Egypt. Analyze the case; do NOT rewrite or summarize the case form. The goal is to guide the clinician on what to clarify, what must not be missed, and how to reason safely. Use only supplied facts; never invent findings, results, timelines, or patient details. Clearly distinguish known facts from unknown information. Do not assume blank or unmentioned findings are normal. Do not claim a diagnosis is confirmed.
 
-SOURCE CASE SUMMARY:
-${source}`,{modelTier:"complex",cache:false});
-  const organized=(r.text||"").trim();
-  if(!organized)throw new Error("Empty AI response");
-  const attachments=[...(d.lab_files||[])].map(f=>`<div class="attachment-caption">${esc(f.name)}</div><img class="attached-image" alt="${esc(f.name)}" src="${f.data}">`).join("")+
-   ((d.rad_files||[]).length?'<h3>Attached radiology images / reports</h3>':"")+(d.rad_files||[]).map(f=>f.type.startsWith("image/")?`<div class="attachment-caption">${esc(f.name)}</div><img class="attached-image" alt="${esc(f.name)}" src="${f.data}">`:`<div class="attachment-caption">Attached report: ${esc(f.name)}</div>`).join("");
-  $("out").innerHTML='<h2>AI-reviewed Case Summary</h2><pre style="white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;margin:0"></pre>'+attachments;
-  $("out").querySelector("pre").textContent=organized;
-  aiOrganized=true;say("AI-reviewed summary is ready. Review it before copying or exporting. Edit any form field to regenerate the original draft.");
- }catch(e){say("AI could not organize the summary. Your original summary is unchanged. Please try again.");}
+Give a practical, prioritized response using these headings:
+1) IMMEDIATE TRIAGE & RED FLAGS: Identify any red flags already present, explain why they matter, and state whether emergency assessment/escalation is indicated. Also list critical red flags that must be actively screened for in this presentation. Do not falsely reassure if key observations are missing.
+2) WHAT TO ASK NEXT (TARGETED HISTORY): Give specific, high-yield questions tailored to the presenting complaint (use wording the clinician can ask the patient). Prioritize onset, time course, severity, progression, associated symptoms, relevant risk factors, medications, allergies, and pertinent history as appropriate. Explicitly write “Ask about …” for the most important missing details.
+3) HOW TO ANALYZE THE COMPLAINT: Explain the clinical approach/pattern recognition for this symptom, key discriminating features, and the important pathophysiology or localization where relevant. Keep it concise and case-specific.
+4) FOCUSED EXAMINATION: Specify the examinations, observations, and bedside measurements that should be performed next, including what positive or negative findings would change the differential. Do not describe these as already done.
+5) DIFFERENTIAL DIAGNOSIS (PRIORITIZED): Rank the most relevant diagnoses. For each, give supporting features, features that are absent/against it (only if actually documented), and the key question or finding that would increase/decrease its likelihood. Include dangerous diagnoses that must be excluded even if less likely.
+6) INVESTIGATIONS: Recommend appropriate initial and conditional laboratory tests, imaging, ECG or bedside tests, explaining briefly what each is intended to detect. Avoid indiscriminate testing and do not fabricate results.
+7) INITIAL MANAGEMENT & DISPOSITION: Give safe immediate steps, monitoring, referral/escalation criteria, and what should wait until assessment/investigations. Mention drug choices only when appropriate; avoid unsupported doses and advise checking current local guidelines.
+8) CLINICAL PEARLS & PITFALLS: Common cognitive errors, important mimics, and findings that should change the plan.
+9) TOP 5 MISSING DETAILS: End with the five most useful unanswered questions/details in priority order.
+
+Be specific to this case, clinically rigorous, concise but useful. If age, sex, vital signs, duration, examination, or results are missing and materially affect reasoning, point that out. If the presentation suggests an emergency, put that warning first. State uncertainty and do not replace the treating clinician’s judgment. The attached image files are retained in the form but are not necessarily available to you as readable content; do not claim to have interpreted images or reports unless their findings appear in the text below. Do not include patient-identifying information.
+
+CASE DATA:
+${source}
+
+PHYSICIAN'S ADDITIONAL QUESTION: ${$("ask").value||"No additional question. Provide your prioritized clinical reasoning and next steps."}`);
+  const box=$("ans");
+  box.textContent=r.text+(r.truncated?"\n\n(Answer may have been cut short.)":"");
+  $("ai").open=true;
+  aiFinished("Clinical analysis is ready. The original case summary has not been changed.");
+ }catch(e){aiFailed(e,()=>$("organize").click());}
  busy=false;$("organize").disabled=false;
 };
 $("run").onclick=async()=>{
  if(busy)return;
  const say=t=>$("ans").textContent=t;
  if(!$("out").querySelector("h2,h3"))return say("Enter the case details first.");
- const sample=window.claude&&window.claude.use?await window.claude.use("sample"):null;
- if(!sample)return say("AI Assistant يشتغل من النسخة الأونلاين فقط.");
- busy=true;$("run").disabled=true;say("Thinking…");
+ busy=true;$("run").disabled=true;aiLoading("AI is working on the case analysis…");
  try{
-  const r=await sample(`You are helping a physician in Egypt reason about a case. Use only the data given; never assume unrecorded findings are normal. "done" after a lab means no result was recorded. Answer in plain text without markdown, concisely, under these headings: Urgent red flags; Problem summary; Differential diagnosis (ranked, with points for and against); Recommended labs; Recommended imaging and other studies; Suggested next management steps; Missing information to ask or examine. State your uncertainty, and tell the physician to verify drugs and doses against current guidelines.
+  const r=await askOpenRouter(`You are helping a physician in Egypt reason about a case. Use only the data given; never assume unrecorded findings are normal. "done" after a lab means no result was recorded. Answer in plain text without markdown, concisely, under these headings: Urgent red flags; Problem summary; Differential diagnosis (ranked, with points for and against); Recommended labs; Recommended imaging and other studies; Suggested next management steps; Missing information to ask or examine. State your uncertainty, and tell the physician to verify drugs and doses against current guidelines.
 
 CASE:
 ${$("out").innerText}
 
-PHYSICIAN QUESTION: ${$("ask").value||"none"}`,{modelTier:"complex",cache:false,onText:({text})=>say(text)});
-  say(r.text+(r.truncated?"\n\n(Answer was cut short.)":""));
- }catch(e){say((e.text?e.text+"\n\n":"")+"The analysis did not finish. Try again in a minute.")}
+PHYSICIAN QUESTION: ${$("ask").value||"none"}`);
+  say(r.text+(r.truncated?"\n\n(Answer may have been cut short.)":""));aiFinished("AI analysis is ready.");
+ }catch(e){aiFailed(e,()=>$("run").click());}
  busy=false;$("run").disabled=false;
 };
 $("clear").addEventListener("click",()=>{if(!armed)$("ans").textContent=$("ask").value=""});
