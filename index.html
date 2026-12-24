@@ -789,8 +789,17 @@ $("pdf").onclick=async()=>{
 // OpenRouter direct browser integration. The API key is exposed in client-side HTML by design.
 const OPENROUTER_API_KEY = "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";
 const OPENROUTER_MODEL = "openrouter/free";
-const AI_TIMEOUT_MS = 45000;
+const AI_TIMEOUT_MS = 120000;
+// Explains the usual OpenRouter failures, with the raw reply kept for diagnosis
+function aiReason(status,detail){
+ const why={401:"المفتاح (API key) مرفوض أو اتعطل. اعمل key جديد من openrouter.ai/keys وبدّله في الملف.",402:"رصيد الحساب أو حد المفتاح خلص.",403:"الطلب اترفض من OpenRouter.",404:"مفيش موديل مجاني متاح بإعدادات الخصوصية الحالية. راجع openrouter.ai/settings/privacy.",429:"وصلت لحد الاستخدام المجاني أو الموديلات مشغولة. جرب بعد شوية."}[status]||"حصلت مشكلة في الخدمة. جرب تاني.";
+ return `${why}\n(${status}: ${detail})`;
+}
 async function askOpenRouter(prompt, onText){
+ try{return await askOnce(prompt,onText)}
+ catch(e){if(!e.again)throw e;await new Promise(r=>setTimeout(r,2500));return askOnce(prompt,onText)}
+}
+async function askOnce(prompt, onText){
  const controller = new AbortController();
  const timeoutId = setTimeout(()=>controller.abort(), AI_TIMEOUT_MS);
  let response, data;
@@ -805,30 +814,30 @@ async function askOpenRouter(prompt, onText){
     "X-Title":"Case Summary Builder"
    },
    // Ask OpenRouter to prefer the fastest currently available free provider/model.
-   body:JSON.stringify({model:OPENROUTER_MODEL, provider:{sort:"throughput",allow_fallbacks:true}, messages:[{role:"user",content:prompt}], temperature:0.2})
+   body:JSON.stringify({model:OPENROUTER_MODEL, messages:[{role:"user",content:prompt}], temperature:0.2})
   });
   data = await response.json().catch(()=>({}));
  } catch(err) {
   if(err.name === "AbortError") throw new Error("TIMEOUT: AI did not respond within 45 seconds. Try again; free models can be busy.");
   throw new Error("NETWORK: Could not connect to OpenRouter. Check your internet connection and try again.");
  } finally { clearTimeout(timeoutId); }
- if(!response.ok){
-  const detail=data?.error?.message || `OpenRouter request failed (${response.status})`;
-  if(response.status===429) throw new Error("RATE_LIMIT: Free-model limit reached or the model is busy. Wait briefly, then retry. "+detail);
-  throw new Error(detail);
+ if(!response.ok||data?.error){
+  const status=data?.error?.code||response.status,detail=data?.error?.message||"request failed";
+  const err=new Error(aiReason(status,detail));err.again=status==429||status>=500;throw err;
  }
  const content=data?.choices?.[0]?.message?.content;
  const result=Array.isArray(content)?content.map(x=>x.text||"").join("\n"):content;
- if(!result) throw new Error("The selected free model returned an empty response. Try again or wait for another free model.");
+ if(!result){const err=new Error("الموديل المجاني رجّع رد فاضي. جرب تاني.");err.again=true;throw err}
  if(onText) onText(result);
  return {text:result, truncated:!!data?.choices?.[0]?.finish_reason && data.choices[0].finish_reason!=="stop"};
 }
 let busy=false;
 let aiOrganized=false;
 let retryAction=null;
-function aiLoading(message){$("msg").classList.add("loading");$("msg").textContent=message;$("retry").hidden=true;retryAction=null;}
+function aiLoading(message){$("ai").open=true;$("ans").style.whiteSpace="pre-wrap";$("ans").textContent=message;$("msg").classList.add("loading");$("msg").textContent=message;$("retry").hidden=true;retryAction=null;}
 function aiFinished(message){$("msg").classList.remove("loading");$("msg").textContent=message;}
 function aiFailed(error, action){
+ $("ans").textContent=error?.message || "AI request failed.";$("ai").open=true;
  $("msg").classList.remove("loading");
  $("msg").textContent=error?.message || "AI request failed. Please try again.";
  retryAction=action; $("retry").hidden=false;
